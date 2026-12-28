@@ -1,0 +1,8 @@
+[package]
+name = "oxidekit-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+oxidekit-core = { path = "../oxidekit-core" }
+clap = { version = "4", features = ["derive"] }

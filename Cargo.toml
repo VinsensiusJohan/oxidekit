@@ -1,0 +1,11 @@
+﻿[workspace]
+resolver = "2"
+members = [
+    "crates/oxidekit-core",
+    "crates/oxidekit-cli",
+    "crates/oxidekit-gui",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"

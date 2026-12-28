@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+
+# External server binaries (Nginx, Apache, PHP, MySQL)
+/bin/
+
+# Runtime & local state
+/run/
+/logs/
+/etc/
+/www/
+config.toml
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+.vscode/
