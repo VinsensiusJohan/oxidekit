@@ -69,6 +69,61 @@ fn find_exe(dir: &Path, exe_name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Mencari DLL modul Apache PHP (`php*apache2_4.dll`, case-insensitive) di dalam satu folder
+/// dan menentukan nama `LoadModule` sesuai versi mayor PHP-nya.
+fn find_php_apache_module_in_dir(dir: &Path) -> Option<(std::path::PathBuf, &'static str)> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        if let Some(major) = lower
+            .strip_prefix("php")
+            .and_then(|rest| rest.strip_suffix("apache2_4.dll"))
+        {
+            if major.is_empty() || !major.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let module_name = match major {
+                "5" => "php5_module",
+                "7" => "php7_module",
+                _ => "php_module",
+            };
+            return Some((p, module_name));
+        }
+    }
+    None
+}
+
+/// Mencari DLL modul Apache PHP (`php*apache2_4.dll`) di `bin/php`, subfolder level 1, dan `level 1/bin`.
+fn find_php_apache_module(php_bin_dir: &Path) -> Option<(std::path::PathBuf, &'static str)> {
+    if let Some(found) = find_php_apache_module_in_dir(php_bin_dir) {
+        return Some(found);
+    }
+    let entries = std::fs::read_dir(php_bin_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if let Some(found) = find_php_apache_module_in_dir(&p) {
+            return Some(found);
+        }
+        let nested_bin = p.join("bin");
+        if nested_bin.is_dir() {
+            if let Some(found) = find_php_apache_module_in_dir(&nested_bin) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Menghentikan proses Windows berdasarkan nama executable (misal: "nginx.exe")
 pub fn stop_process_by_name(exe_name: &str) -> Result<(), String> {
     let status = new_cmd("taskkill")
@@ -210,8 +265,13 @@ fn contains_legacy_stack_path(s: &str) -> bool {
 }
 
 /// Memberi komentar pada directive `Include` / `IncludeOptional` di `httpd.conf`
-/// yang masih mengarah ke instalasi Laragon atau XAMPP.
-pub fn sanitize_apache_httpd_conf(conf_path: &Path) -> Result<(), String> {
+/// yang masih mengarah ke instalasi Laragon atau XAMPP, mengaktifkan
+/// `proxy_module` dan `proxy_fcgi_module` untuk handler PHP FastCGI, serta
+/// menyinkronkan directive `Listen` dengan `apache_port` bila diberikan.
+pub fn sanitize_apache_httpd_conf(
+    conf_path: &Path,
+    apache_port: Option<u16>,
+) -> Result<(), String> {
     if !conf_path.is_file() {
         return Ok(());
     }
@@ -219,6 +279,7 @@ pub fn sanitize_apache_httpd_conf(conf_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Gagal membaca '{}': {}", conf_path.display(), e))?;
 
     let mut changed = false;
+    let mut has_listen = false;
     let newline = if content.contains("\r\n") {
         "\r\n"
     } else {
@@ -234,12 +295,43 @@ pub fn sanitize_apache_httpd_conf(conf_path: &Path) -> Result<(), String> {
             || lower.starts_with("include\t")
             || lower.starts_with("includeoptional ")
             || lower.starts_with("includeoptional\t");
+        let is_listen = lower.starts_with("listen ") || lower.starts_with("listen\t");
 
         if !lower.starts_with('#') && is_include && contains_legacy_stack_path(trimmed) {
             out_lines.push(format!("# [oxidekit-disabled] {}", line));
             changed = true;
+        } else if !lower.starts_with('#') && is_listen && apache_port.is_some() {
+            let port = apache_port.unwrap();
+            if !has_listen {
+                let desired = format!("Listen {}", port);
+                if line.trim() != desired {
+                    changed = true;
+                }
+                out_lines.push(desired);
+                has_listen = true;
+            } else {
+                out_lines.push(format!("# [oxidekit-disabled] {}", line));
+                changed = true;
+            }
+        } else if let Some(uncommented) = trimmed.strip_prefix('#').map(|s| s.trim_start()) {
+            let uncommented_lower = uncommented.to_lowercase();
+            let is_proxy_mod = uncommented_lower == "loadmodule proxy_module modules/mod_proxy.so"
+                || uncommented_lower == "loadmodule proxy_fcgi_module modules/mod_proxy_fcgi.so";
+            if is_proxy_mod {
+                out_lines.push(uncommented.to_string());
+                changed = true;
+            } else {
+                out_lines.push(line.to_string());
+            }
         } else {
             out_lines.push(line.to_string());
+        }
+    }
+
+    if let Some(port) = apache_port {
+        if !has_listen {
+            out_lines.push(format!("Listen {}", port));
+            changed = true;
         }
     }
 
@@ -271,6 +363,7 @@ pub fn sanitize_php_ini_content(
     let mut has_extension_dir = false;
     let mut has_error_log = false;
     let mut has_session_save_path = false;
+    let mut has_cgi_fix_pathinfo = false;
     let mut has_mysqli_default_port = false;
 
     let mut out_lines = Vec::new();
@@ -310,6 +403,15 @@ pub fn sanitize_php_ini_content(
                     has_session_save_path = true;
                     continue;
                 }
+                "doc_root" => {
+                    out_lines.push(format!("; [oxidekit-disabled] {}", line));
+                    continue;
+                }
+                "cgi.fix_pathinfo" if base_dir_unix.is_some() => {
+                    out_lines.push("cgi.fix_pathinfo = 1".to_string());
+                    has_cgi_fix_pathinfo = true;
+                    continue;
+                }
                 "mysqli.default_port" if mysql_port.is_some() => {
                     out_lines.push(format!("mysqli.default_port = {}", mysql_port.unwrap()));
                     has_mysqli_default_port = true;
@@ -340,6 +442,9 @@ pub fn sanitize_php_ini_content(
         }
         if !has_session_save_path {
             appended.push(format!("session.save_path = \"{}/temp\"", base_unix));
+        }
+        if !has_cgi_fix_pathinfo {
+            appended.push("cgi.fix_pathinfo = 1".to_string());
         }
     }
     if let Some(port) = mysql_port {
@@ -487,17 +592,85 @@ pub fn start_service_detached(base_dir: &Path, service: &str) -> Result<(), Stri
             };
             let apache_root_unix = apache_root.to_string_lossy().replace('\\', "/");
 
-            sanitize_apache_httpd_conf(&apache_root.join("conf").join("httpd.conf"))?;
+            sanitize_apache_httpd_conf(
+                &apache_root.join("conf").join("httpd.conf"),
+                Some(config.ports.apache),
+            )?;
+
+            let php_bin_dir = base_dir.join("bin").join("php");
+            let active_php_dir = config
+                .versions
+                .php
+                .as_deref()
+                .map(|v| php_bin_dir.join(v))
+                .filter(|p| p.is_dir());
+
+            let detected_mod_php = active_php_dir
+                .as_deref()
+                .and_then(find_php_apache_module_in_dir)
+                .or_else(|| find_php_apache_module(&php_bin_dir));
 
             let www_dir = base_dir.join("www");
             let apache_etc_dir = base_dir.join("etc").join("apache");
             let root_conf_path = apache_etc_dir.join("oxidekit-root.conf");
-            let www_dir_unix = www_dir.to_string_lossy().replace('\\', "/");
+            let www_dir_unix = www_dir
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_string();
             let root_conf_unix = root_conf_path.to_string_lossy().replace('\\', "/");
+
+            let php_handler_block = if let Some((dll_path, module_name)) = detected_mod_php {
+                let php_dir = dll_path
+                    .parent()
+                    .ok_or_else(|| "Folder induk DLL Apache PHP tidak valid.".to_string())?;
+                let php_dir_unix = php_dir.to_string_lossy().replace('\\', "/");
+                let dll_path_unix = dll_path.to_string_lossy().replace('\\', "/");
+
+                let etc_php_dir = base_dir.join("etc").join("php");
+                let etc_php_ini = etc_php_dir.join("php.ini");
+                let source_ini = [
+                    php_dir.join("php.ini"),
+                    php_dir.join("php.ini-development"),
+                    php_dir.join("php.ini-production"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file());
+                let raw_ini = match source_ini {
+                    Some(path) => std::fs::read_to_string(&path)
+                        .map_err(|e| format!("Gagal membaca '{}': {}", path.display(), e))?,
+                    None => String::new(),
+                };
+                let generated_ini = sanitize_php_ini_content(
+                    &raw_ini,
+                    Some(&php_dir_unix),
+                    Some(&base_dir_unix),
+                    Some(config.ports.mysql),
+                );
+                std::fs::write(&etc_php_ini, generated_ini)
+                    .map_err(|e| format!("Gagal menulis etc/php/php.ini: {}", e))?;
+                let etc_php_dir_unix = etc_php_dir.to_string_lossy().replace('\\', "/");
+
+                format!(
+                    "LoadModule {module_name} \"{dll}\"\nPHPIniDir \"{etc_php_dir}\"\nAddHandler application/x-httpd-php .php\n",
+                    module_name = module_name,
+                    dll = dll_path_unix,
+                    etc_php_dir = etc_php_dir_unix
+                )
+            } else {
+                // Fallback otomatis ke mod_proxy_fcgi untuk PHP Non-Thread Safe (NTS)
+                format!(
+                    "ProxyFCGIBackendType GENERIC\nProxyFCGISetEnvIf \"req_novary('REQUEST_URI') =~ m#^([^?]+)#\" SCRIPT_FILENAME \"{www}$1\"\n<FilesMatch \"\\.php$\">\n    SetHandler \"proxy:fcgi://127.0.0.1:{php_port}/\"\n</FilesMatch>\n",
+                    www = www_dir_unix,
+                    php_port = config.ports.php
+                )
+            };
+
             let root_conf_content = format!(
-                "ServerName localhost:{port}\nDocumentRoot \"{www}\"\n<Directory \"{www}\">\n    Options Indexes FollowSymLinks\n    AllowOverride All\n    Require all granted\n</Directory>\n",
+                "ServerName localhost:{port}\nDocumentRoot \"{www}\"\n<Directory \"{www}\">\n    Options Indexes FollowSymLinks\n    AllowOverride All\n    Require all granted\n</Directory>\nDirectoryIndex index.php index.html index.htm\n{php_handler}",
                 port = config.ports.apache,
-                www = www_dir_unix
+                www = www_dir_unix,
+                php_handler = php_handler_block
             );
             std::fs::write(&root_conf_path, root_conf_content)
                 .map_err(|e| format!("Gagal menulis oxidekit-root.conf: {}", e))?;
@@ -509,8 +682,6 @@ pub fn start_service_detached(base_dir: &Path, service: &str) -> Result<(), Stri
                     &apache_root_unix,
                     "-c",
                     &format!("Define SRVROOT \"{}\"", apache_root_unix),
-                    "-c",
-                    &format!("Listen {}", config.ports.apache),
                     "-c",
                     &format!("Include \"{}\"", root_conf_unix),
                 ])
@@ -529,10 +700,27 @@ pub fn start_service_detached(base_dir: &Path, service: &str) -> Result<(), Stri
     }
 }
 
-/// Me-restart satu service atau semua service (`all`)
+/// Me-restart satu service atau semua service (`all`).
+/// Saat `all`, jika port Nginx (`config.ports.http`) dan Apache (`config.ports.apache`)
+/// berbeda, keduanya dijalankan bersamaan. Jika port keduanya sama, hanya web server aktif
+/// sesuai `config.general.web_server` (default `"apache"`) yang dijalankan.
 pub fn restart_services(base_dir: &Path, target: &str) -> Result<Vec<String>, String> {
+    let config =
+        crate::OxideConfig::load_or_create(base_dir.join("config.toml")).unwrap_or_default();
+    let ports_conflict = config.ports.http == config.ports.apache;
+    let (active_ws, inactive_ws) = match config.general.web_server.trim().to_lowercase().as_str() {
+        "nginx" => ("nginx", "apache"),
+        _ => ("apache", "nginx"),
+    };
+
     let targets: Vec<&str> = match target {
-        "all" => vec!["nginx", "apache", "php", "mysql"],
+        "all" => {
+            if ports_conflict {
+                vec![active_ws, "php", "mysql"]
+            } else {
+                vec!["nginx", "apache", "php", "mysql"]
+            }
+        }
         "nginx" | "apache" | "php" | "mysql" => vec![target],
         other => {
             return Err(format!(
@@ -544,7 +732,32 @@ pub fn restart_services(base_dir: &Path, target: &str) -> Result<Vec<String>, St
 
     let mut logs = Vec::new();
 
+    // Saat "all" dan port Nginx == Apache, hentikan web server lain yang sedang berjalan.
+    if target == "all" && ports_conflict {
+        if let Some(pid) = get_managed_pid(base_dir, inactive_ws) {
+            stop_pid(pid)?;
+            remove_pid(base_dir, inactive_ws);
+            logs.push(format!(
+                "Service '{}' dihentikan untuk menghindari bentrok port {}.",
+                inactive_ws, config.ports.http
+            ));
+        }
+    }
+
     for svc in targets {
+        // Hanya hentikan web server lain jika port keduanya benar-benar sama.
+        if ports_conflict && (svc == "apache" || svc == "nginx") {
+            let other_ws = if svc == "apache" { "nginx" } else { "apache" };
+            if let Some(pid) = get_managed_pid(base_dir, other_ws) {
+                stop_pid(pid)?;
+                remove_pid(base_dir, other_ws);
+                logs.push(format!(
+                    "Service '{}' dihentikan untuk menghindari bentrok port {} dengan '{}'.",
+                    other_ws, config.ports.http, svc
+                ));
+            }
+        }
+
         if let Some(pid) = get_managed_pid(base_dir, svc) {
             stop_pid(pid)?;
             remove_pid(base_dir, svc);

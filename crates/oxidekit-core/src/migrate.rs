@@ -150,7 +150,7 @@ pub fn copy_toolchain(item: &DetectedToolchain, oxide_base_dir: &Path) -> Result
 
     match item.engine {
         EngineKind::Apache => {
-            crate::process::sanitize_apache_httpd_conf(&dest.join("conf").join("httpd.conf"))?;
+            crate::process::sanitize_apache_httpd_conf(&dest.join("conf").join("httpd.conf"), None)?;
         }
         EngineKind::Php => {
             let php_ini = dest.join("php.ini");
