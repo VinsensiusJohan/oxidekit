@@ -19,7 +19,8 @@ pub use migrate::{
 pub use path_resolver::{PathError, PathResolver};
 pub use preflight::{check_vcredist, find_port_owner, is_port_available, PortOwner};
 pub use process::{
-    get_managed_pid, reload_nginx, restart_services, start_service_detached, stop_services,
+    ensure_runtime_dirs, get_managed_pid, reload_nginx, restart_services,
+    sanitize_apache_httpd_conf, start_service_detached, stop_services,
 };
 pub use projects::{list_projects, ProjectInfo};
 pub use sites::{add_site, ensure_sites_dir, list_sites, remove_site, SiteEntry};

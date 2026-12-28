@@ -33,6 +33,7 @@ pub fn add_site(
     name: &str,
     raw_path: &str,
     port: u16,
+    php_port: u16,
     domain: Option<&str>,
 ) -> Result<SiteEntry, String> {
     let clean_name = name.trim().to_lowercase().replace(' ', "-");
@@ -72,7 +73,7 @@ server {{
     }}
 
     location ~ \.php$ {{
-        fastcgi_pass   127.0.0.1:9000;
+        fastcgi_pass   127.0.0.1:{php_port};
         fastcgi_index  index.php;
         fastcgi_param  SCRIPT_FILENAME  $document_root$fastcgi_script_name;
         include        fastcgi_params;
@@ -81,6 +82,7 @@ server {{
 "#,
         root = nginx_root,
         port = port,
+        php_port = php_port,
         domain = site_domain,
     );
 
@@ -96,6 +98,10 @@ server {{
 
 /// Membaca semua site yang sudah terdaftar dari folder `sites-enabled/`
 pub fn list_sites(base_dir: &Path) -> Vec<SiteEntry> {
+    let default_port = crate::OxideConfig::load_or_create(base_dir.join("config.toml"))
+        .unwrap_or_default()
+        .ports
+        .http;
     let sites_dir = base_dir.join("etc").join("nginx").join("sites-enabled");
     let mut sites = Vec::new();
     let Ok(entries) = fs::read_dir(sites_dir) else {
@@ -114,7 +120,7 @@ pub fn list_sites(base_dir: &Path) -> Vec<SiteEntry> {
 
             let mut root_path = String::new();
             let mut domain = format!("{}.localhost", name);
-            let mut port = 8081u16;
+            let mut port = default_port;
 
             for line in content.lines() {
                 let t = line.trim();

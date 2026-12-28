@@ -182,7 +182,7 @@ fn main() {
 
             check_port("HTTP", config.ports.http);
             check_port("HTTPS", config.ports.https);
-            check_port("PHP-CGI", 9000);
+            check_port("PHP-CGI", config.ports.php);
             check_port("MySQL", config.ports.mysql);
         }
         Commands::Versions => {
@@ -304,7 +304,7 @@ fn main() {
                         }
                     }
 
-                    // 2. Jalankan PHP-CGI jika versinya sudah dipilih & port 9000 tersedia
+                    // 2. Jalankan PHP-CGI jika versinya sudah dipilih & port PHP-CGI tersedia
                     if let Some(php_ver) = &config.versions.php {
                         let php_cgi_path = resolver
                             .base_dir()
@@ -313,22 +313,24 @@ fn main() {
                             .join(php_ver)
                             .join("php-cgi.exe");
 
-                        if php_cgi_path.exists() && is_port_available(9000) {
+                        if php_cgi_path.exists() && is_port_available(config.ports.php) {
                             let mut cmd = Command::new(&php_cgi_path);
-                            cmd.arg("-b").arg("127.0.0.1:9000");
+                            cmd.arg("-b").arg(format!("127.0.0.1:{}", config.ports.php));
 
                             let child = cmd.spawn().expect("Gagal menjalankan php-cgi.exe");
                             job.assign_process(child.as_raw_handle() as _)
                                 .expect("Gagal mengikat php-cgi ke Windows Job Object");
                             println!(
-                                "[OK] 'php-cgi' ({}) berjalan di 127.0.0.1:9000 (PID: {}).",
+                                "[OK] 'php-cgi' ({}) berjalan di 127.0.0.1:{} (PID: {}).",
                                 php_ver,
+                                config.ports.php,
                                 child.id()
                             );
                             children.push(child);
-                        } else if !is_port_available(9000) {
+                        } else if !is_port_available(config.ports.php) {
                             eprintln!(
-                                "[WARN] Port PHP-CGI (9000) sedang dipakai, php-cgi dilewati."
+                                "[WARN] Port PHP-CGI ({}) sedang dipakai, php-cgi dilewati.",
+                                config.ports.php
                             );
                         }
                     }
@@ -465,9 +467,11 @@ fn main() {
                             .join(php_ver)
                             .join("php-cgi.exe");
 
-                        if php_cgi_path.exists() && is_port_available(9000) {
+                        if php_cgi_path.exists() && is_port_available(config.ports.php) {
                             let mut php_cmd = Command::new(&php_cgi_path);
-                            php_cmd.arg("-b").arg("127.0.0.1:9000");
+                            php_cmd
+                                .arg("-b")
+                                .arg(format!("127.0.0.1:{}", config.ports.php));
 
                             let child_php = php_cmd.spawn().expect("Gagal menjalankan php-cgi.exe");
 
@@ -475,8 +479,9 @@ fn main() {
                                 .expect("Gagal mengikat php-cgi ke Windows Job Object");
 
                             println!(
-                                "[OK] 'php-cgi' ({}) berjalan di 127.0.0.1:9000 (PID: {}).",
+                                "[OK] 'php-cgi' ({}) berjalan di 127.0.0.1:{} (PID: {}).",
                                 php_ver,
+                                config.ports.php,
                                 child_php.id()
                             );
                             php_child = Some(child_php);
@@ -557,6 +562,7 @@ fn main() {
                     &name,
                     &path,
                     config.ports.http,
+                    config.ports.php,
                     domain.as_deref(),
                 ) {
                     Ok(site) => {

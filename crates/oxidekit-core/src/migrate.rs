@@ -137,6 +137,8 @@ pub fn detect_default_installs() -> Vec<(String, PathBuf)> {
 /// Menyalin folder toolchain secara rekursif ke `oxide_base_dir\bin\<engine>\<version_name>`.
 /// Untuk MySQL/MariaDB, folder `data` sengaja dilewati agar tidak menyalin database lokal / InnoDB.
 pub fn copy_toolchain(item: &DetectedToolchain, oxide_base_dir: &Path) -> Result<PathBuf, String> {
+    crate::process::ensure_runtime_dirs(oxide_base_dir)?;
+
     let dest = oxide_base_dir
         .join("bin")
         .join(item.engine.folder_name())
@@ -145,6 +147,24 @@ pub fn copy_toolchain(item: &DetectedToolchain, oxide_base_dir: &Path) -> Result
     let skip_data_dir = item.engine == EngineKind::Mysql;
     copy_dir_recursive(&item.source_path, &dest, skip_data_dir)
         .map_err(|e| format!("Gagal menyalin '{}': {}", item.version_name, e))?;
+
+    match item.engine {
+        EngineKind::Apache => {
+            crate::process::sanitize_apache_httpd_conf(&dest.join("conf").join("httpd.conf"))?;
+        }
+        EngineKind::Php => {
+            let php_ini = dest.join("php.ini");
+            if php_ini.is_file() {
+                if let Ok(content) = fs::read_to_string(&php_ini) {
+                    let sanitized =
+                        crate::process::sanitize_php_ini_content(&content, None, None, None);
+                    fs::write(&php_ini, sanitized)
+                        .map_err(|e| format!("Gagal sanitasi php.ini: {}", e))?;
+                }
+            }
+        }
+        _ => {}
+    }
 
     Ok(dest)
 }

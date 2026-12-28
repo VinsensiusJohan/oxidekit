@@ -96,15 +96,69 @@ pub fn stop_process_by_name(exe_name: &str) -> Result<(), String> {
     }
 }
 
+fn prepare_nginx_conf(
+    base_dir: &Path,
+    config: &crate::OxideConfig,
+) -> Result<std::path::PathBuf, String> {
+    ensure_runtime_dirs(base_dir)?;
+    let base_dir_unix = base_dir.to_string_lossy().replace('\\', "/");
+    let conf_path = base_dir.join("etc").join("nginx").join("nginx.conf");
+    let conf_content = format!(
+        r#"worker_processes  1;
+
+events {{
+    worker_connections  1024;
+}}
+
+http {{
+    include       mime.types;
+    include       sites-enabled/*.conf;
+    default_type  application/octet-stream;
+    sendfile      on;
+
+    error_log  "{base}/logs/nginx_error.log";
+    access_log "{base}/logs/nginx_access.log";
+
+    server {{
+        listen       {http_port};
+        server_name  localhost;
+
+        root   "{base}/www";
+        index  index.php index.html index.htm;
+
+        location / {{
+            try_files $uri $uri/ =404;
+        }}
+
+        location ~ \.php$ {{
+            fastcgi_pass   127.0.0.1:{php_port};
+            fastcgi_index  index.php;
+            fastcgi_param  SCRIPT_FILENAME  $document_root$fastcgi_script_name;
+            include        fastcgi_params;
+        }}
+    }}
+}}
+"#,
+        base = base_dir_unix,
+        http_port = config.ports.http,
+        php_port = config.ports.php,
+    );
+    std::fs::write(&conf_path, conf_content)
+        .map_err(|e| format!("Gagal menulis etc/nginx/nginx.conf: {}", e))?;
+    Ok(conf_path)
+}
+
 /// Me-reload konfigurasi Nginx tanpa mematikan proses (`nginx -s reload`)
 pub fn reload_nginx(base_dir: &Path) -> Result<(), String> {
+    let config =
+        crate::OxideConfig::load_or_create(base_dir.join("config.toml")).unwrap_or_default();
+    let conf_path = prepare_nginx_conf(base_dir, &config)?;
     let bin_dir = base_dir.join("bin").join("nginx");
     let nginx_exe = find_exe(&bin_dir, "nginx.exe")
         .ok_or_else(|| format!("nginx.exe tidak ditemukan di {}", bin_dir.display()))?;
     let nginx_root = nginx_exe
         .parent()
         .ok_or_else(|| "Folder induk nginx.exe tidak valid.".to_string())?;
-    let conf_path = base_dir.join("etc").join("nginx").join("nginx.conf");
 
     let output = new_cmd(&nginx_exe)
         .current_dir(nginx_root)
@@ -127,17 +181,197 @@ pub fn reload_nginx(base_dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Memastikan seluruh folder runtime standar OxideKit tersedia.
+pub fn ensure_runtime_dirs(base_dir: &Path) -> Result<(), String> {
+    let dirs = [
+        base_dir.join("www"),
+        base_dir.join("etc").join("apache"),
+        base_dir.join("etc").join("php"),
+        base_dir.join("etc").join("mysql"),
+        base_dir.join("etc").join("nginx").join("sites-enabled"),
+        base_dir.join("run"),
+        base_dir.join("logs"),
+        base_dir.join("temp"),
+        base_dir.join("data").join("mysql"),
+    ];
+    for dir in dirs {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Gagal membuat folder '{}': {}", dir.display(), e))?;
+    }
+    Ok(())
+}
+
+fn contains_legacy_stack_path(s: &str) -> bool {
+    let lower = s.to_lowercase();
+    lower.contains("c:/laragon")
+        || lower.contains("c:\\laragon")
+        || lower.contains("c:/xampp")
+        || lower.contains("c:\\xampp")
+}
+
+/// Memberi komentar pada directive `Include` / `IncludeOptional` di `httpd.conf`
+/// yang masih mengarah ke instalasi Laragon atau XAMPP.
+pub fn sanitize_apache_httpd_conf(conf_path: &Path) -> Result<(), String> {
+    if !conf_path.is_file() {
+        return Ok(());
+    }
+    let content = std::fs::read_to_string(conf_path)
+        .map_err(|e| format!("Gagal membaca '{}': {}", conf_path.display(), e))?;
+
+    let mut changed = false;
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let ends_with_newline = content.ends_with('\n');
+
+    let mut out_lines = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        let lower = trimmed.to_lowercase();
+        let is_include = lower.starts_with("include ")
+            || lower.starts_with("include\t")
+            || lower.starts_with("includeoptional ")
+            || lower.starts_with("includeoptional\t");
+
+        if !lower.starts_with('#') && is_include && contains_legacy_stack_path(trimmed) {
+            out_lines.push(format!("# [oxidekit-disabled] {}", line));
+            changed = true;
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+
+    if changed {
+        let mut updated = out_lines.join(newline);
+        if ends_with_newline {
+            updated.push_str(newline);
+        }
+        std::fs::write(conf_path, updated)
+            .map_err(|e| format!("Gagal menulis '{}': {}", conf_path.display(), e))?;
+    }
+    Ok(())
+}
+
+/// Membersihkan path hardcoded Laragon/XAMPP di konten `php.ini` dan opsional
+/// menerapkan override portabel milik OxideKit.
+pub fn sanitize_php_ini_content(
+    content: &str,
+    php_root_unix: Option<&str>,
+    base_dir_unix: Option<&str>,
+    mysql_port: Option<u16>,
+) -> String {
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let mut has_extension_dir = false;
+    let mut has_error_log = false;
+    let mut has_session_save_path = false;
+    let mut has_mysqli_default_port = false;
+
+    let mut out_lines = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('[') {
+            out_lines.push(line.to_string());
+            continue;
+        }
+
+        if let Some((raw_key, raw_val)) = trimmed.split_once('=') {
+            let key = raw_key.trim().to_lowercase();
+            let val = raw_val.trim();
+
+            match key.as_str() {
+                "extension_dir" if php_root_unix.is_some() => {
+                    out_lines.push(format!(
+                        "extension_dir = \"{}/ext\"",
+                        php_root_unix.unwrap()
+                    ));
+                    has_extension_dir = true;
+                    continue;
+                }
+                "error_log" if base_dir_unix.is_some() => {
+                    out_lines.push(format!(
+                        "error_log = \"{}/logs/php_errors.log\"",
+                        base_dir_unix.unwrap()
+                    ));
+                    has_error_log = true;
+                    continue;
+                }
+                "session.save_path" if base_dir_unix.is_some() => {
+                    out_lines.push(format!(
+                        "session.save_path = \"{}/temp\"",
+                        base_dir_unix.unwrap()
+                    ));
+                    has_session_save_path = true;
+                    continue;
+                }
+                "mysqli.default_port" if mysql_port.is_some() => {
+                    out_lines.push(format!("mysqli.default_port = {}", mysql_port.unwrap()));
+                    has_mysqli_default_port = true;
+                    continue;
+                }
+                "sendmail_path" | "include_path" | "curl.cainfo"
+                    if contains_legacy_stack_path(val) =>
+                {
+                    out_lines.push(format!("; [oxidekit-disabled] {}", line));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        out_lines.push(line.to_string());
+    }
+
+    let mut appended = Vec::new();
+    if let Some(php_root) = php_root_unix {
+        if !has_extension_dir {
+            appended.push(format!("extension_dir = \"{}/ext\"", php_root));
+        }
+    }
+    if let Some(base_unix) = base_dir_unix {
+        if !has_error_log {
+            appended.push(format!("error_log = \"{}/logs/php_errors.log\"", base_unix));
+        }
+        if !has_session_save_path {
+            appended.push(format!("session.save_path = \"{}/temp\"", base_unix));
+        }
+    }
+    if let Some(port) = mysql_port {
+        if !has_mysqli_default_port {
+            appended.push(format!("mysqli.default_port = {}", port));
+        }
+    }
+
+    if !appended.is_empty() {
+        out_lines.push(String::new());
+        out_lines.push("; [oxidekit-overrides]".to_string());
+        out_lines.extend(appended);
+    }
+
+    let mut result = out_lines.join(newline);
+    result.push_str(newline);
+    result
+}
+
 /// Menyalakan satu service di background secara detached
 pub fn start_service_detached(base_dir: &Path, service: &str) -> Result<(), String> {
+    ensure_runtime_dirs(base_dir)?;
     let config =
         crate::OxideConfig::load_or_create(base_dir.join("config.toml")).unwrap_or_default();
+    let base_dir_unix = base_dir.to_string_lossy().replace('\\', "/");
     match service {
         "nginx" => {
             let bin_dir = base_dir.join("bin").join("nginx");
             let nginx_exe = find_exe(&bin_dir, "nginx.exe")
                 .ok_or_else(|| format!("nginx.exe tidak ditemukan di {}", bin_dir.display()))?;
             let nginx_root = nginx_exe.parent().unwrap();
-            let conf_path = base_dir.join("etc").join("nginx").join("nginx.conf");
+            let conf_path = prepare_nginx_conf(base_dir, &config)?;
 
             let child = new_cmd(&nginx_exe)
                 .current_dir(nginx_root)
@@ -160,10 +394,41 @@ pub fn start_service_detached(base_dir: &Path, service: &str) -> Result<(), Stri
             let php_cgi = find_exe(&bin_dir, "php-cgi.exe")
                 .ok_or_else(|| format!("php-cgi.exe tidak ditemukan di {}", bin_dir.display()))?;
             let php_root = php_cgi.parent().unwrap();
+            let php_root_unix = php_root.to_string_lossy().replace('\\', "/");
+
+            let source_ini = [
+                php_root.join("php.ini"),
+                php_root.join("php.ini-development"),
+                php_root.join("php.ini-production"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file());
+
+            let raw_ini = match source_ini {
+                Some(path) => std::fs::read_to_string(&path)
+                    .map_err(|e| format!("Gagal membaca '{}': {}", path.display(), e))?,
+                None => String::new(),
+            };
+
+            let etc_php_ini = base_dir.join("etc").join("php").join("php.ini");
+            let generated_ini = sanitize_php_ini_content(
+                &raw_ini,
+                Some(&php_root_unix),
+                Some(&base_dir_unix),
+                Some(config.ports.mysql),
+            );
+            std::fs::write(&etc_php_ini, generated_ini)
+                .map_err(|e| format!("Gagal menulis etc/php/php.ini: {}", e))?;
+            let etc_php_ini_unix = etc_php_ini.to_string_lossy().replace('\\', "/");
 
             let child = new_cmd(&php_cgi)
                 .current_dir(php_root)
-                .args(["-b", &format!("127.0.0.1:{}", config.ports.php)])
+                .args([
+                    "-c",
+                    &etc_php_ini_unix,
+                    "-b",
+                    &format!("127.0.0.1:{}", config.ports.php),
+                ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -183,10 +448,22 @@ pub fn start_service_detached(base_dir: &Path, service: &str) -> Result<(), Stri
             } else {
                 mysql_bin_dir
             };
+            let mysql_root_unix = mysql_basedir.to_string_lossy().replace('\\', "/");
+
+            let my_ini_path = base_dir.join("etc").join("mysql").join("my.ini");
+            let my_ini_content = format!(
+                "[mysqld]\nbasedir=\"{mysql_root}\"\ndatadir=\"{base}/data/mysql\"\nlog-error=\"{base}/logs/mysql_error.log\"\nport={port}\n\n[client]\nport={port}\n",
+                mysql_root = mysql_root_unix,
+                base = base_dir_unix,
+                port = config.ports.mysql,
+            );
+            std::fs::write(&my_ini_path, my_ini_content)
+                .map_err(|e| format!("Gagal menulis etc/mysql/my.ini: {}", e))?;
+            let my_ini_unix = my_ini_path.to_string_lossy().replace('\\', "/");
 
             let child = new_cmd(&mysqld)
                 .current_dir(mysql_basedir)
-                .args([&format!("--port={}", config.ports.mysql), "--port=3307"])
+                .args([&format!("--defaults-file={}", my_ini_unix)])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -210,6 +487,21 @@ pub fn start_service_detached(base_dir: &Path, service: &str) -> Result<(), Stri
             };
             let apache_root_unix = apache_root.to_string_lossy().replace('\\', "/");
 
+            sanitize_apache_httpd_conf(&apache_root.join("conf").join("httpd.conf"))?;
+
+            let www_dir = base_dir.join("www");
+            let apache_etc_dir = base_dir.join("etc").join("apache");
+            let root_conf_path = apache_etc_dir.join("oxidekit-root.conf");
+            let www_dir_unix = www_dir.to_string_lossy().replace('\\', "/");
+            let root_conf_unix = root_conf_path.to_string_lossy().replace('\\', "/");
+            let root_conf_content = format!(
+                "ServerName localhost:{port}\nDocumentRoot \"{www}\"\n<Directory \"{www}\">\n    Options Indexes FollowSymLinks\n    AllowOverride All\n    Require all granted\n</Directory>\n",
+                port = config.ports.apache,
+                www = www_dir_unix
+            );
+            std::fs::write(&root_conf_path, root_conf_content)
+                .map_err(|e| format!("Gagal menulis oxidekit-root.conf: {}", e))?;
+
             let child = new_cmd(&httpd_exe)
                 .current_dir(apache_root)
                 .args([
@@ -219,6 +511,8 @@ pub fn start_service_detached(base_dir: &Path, service: &str) -> Result<(), Stri
                     &format!("Define SRVROOT \"{}\"", apache_root_unix),
                     "-c",
                     &format!("Listen {}", config.ports.apache),
+                    "-c",
+                    &format!("Include \"{}\"", root_conf_unix),
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

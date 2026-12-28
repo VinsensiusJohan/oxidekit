@@ -28,7 +28,7 @@ fn main() -> eframe::Result<()> {
 fn resolve_base_dir() -> PathBuf {
     if let Ok(exe_path) = std::env::current_exe() {
         for ancestor in exe_path.ancestors().skip(1) {
-            if ancestor.join("oxidekit.toml").exists() || ancestor.join("bin").is_dir() {
+            if ancestor.join("config.toml").exists() || ancestor.join("bin").is_dir() {
                 return ancestor.to_path_buf();
             }
         }
@@ -99,7 +99,7 @@ struct OxideKitApp {
 impl OxideKitApp {
     fn new() -> Self {
         let base_dir = resolve_base_dir();
-        let config_path = base_dir.join("oxidekit.toml");
+        let config_path = base_dir.join("config.toml");
         let config = OxideConfig::load_or_create(&config_path).unwrap_or_default();
 
         let mut app = Self {
@@ -178,7 +178,7 @@ impl OxideKitApp {
     }
 
     fn save_config(&mut self) {
-        let config_path = self.base_dir.join("oxidekit.toml");
+        let config_path = self.base_dir.join("config.toml");
         match self.config.save(&config_path) {
             Ok(()) => self.set_message(
                 "Versi berhasil disimpan. Restart service agar versi baru aktif.".to_string(),
@@ -189,6 +189,9 @@ impl OxideKitApp {
     }
 
     fn refresh_status(&mut self) {
+        if let Ok(cfg) = OxideConfig::load_or_create(self.base_dir.join("config.toml")) {
+            self.config = cfg;
+        }
         self.status.nginx = get_managed_pid(&self.base_dir, "nginx").map(|pid| PortOwner {
             pid,
             name: "nginx.exe".to_string(),
@@ -305,7 +308,8 @@ impl OxideKitApp {
             &self.base_dir,
             &self.new_site_name,
             &self.new_site_path,
-            8081,
+            self.config.ports.http,
+            self.config.ports.php,
             domain_opt,
         ) {
             Ok(entry) => {
